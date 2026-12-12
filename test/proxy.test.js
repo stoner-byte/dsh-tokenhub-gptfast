@@ -468,3 +468,77 @@ test('apply registers its effect synchronously', { timeout: 5000 }, async () => 
 
   assert.equal(registered, true)
 })
+
+test('aborts the client transfer when the upstream breaks mid-event', { timeout: 5000 }, async (t) => {
+  const stub = await startStub((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: {"type":"response.created"}\n\n')
+    res.write('data: {"type":"response.output_text.delta","delta":"half')
+    setTimeout(() => res.destroy(), 20)
+  })
+  const proxy = await startProxy({ upstreamBaseURL: `http://127.0.0.1:${stub.port}/v1`, enabled: true })
+  t.after(() => {
+    stub.server.close()
+    proxy.server.close()
+  })
+
+  const outcome = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: proxy.port, path: '/v1/responses', method: 'POST' }, (res) => {
+      let text = ''
+      res.on('data', (chunk) => {
+        text += chunk.toString('utf8')
+      })
+      res.on('close', () => resolve({ complete: res.complete, text }))
+    })
+    req.on('error', reject)
+    req.end(JSON.stringify({ model: 'gpt-6.1-sol', stream: true }))
+  })
+
+  assert.equal(outcome.complete, false)
+  assert.ok(!outcome.text.includes('dsh-tokenhub-gptfast upstream error'))
+  assert.ok(outcome.text.startsWith('data: {"type":"response.created"}'))
+})
+
+test('reports a 502 when the upstream fails before sending headers', { timeout: 5000 }, async (t) => {
+  const stub = await startStub((req, res) => {
+    res.destroy()
+  })
+  const proxy = await startProxy({ upstreamBaseURL: `http://127.0.0.1:${stub.port}/v1`, enabled: true })
+  t.after(() => {
+    stub.server.close()
+    proxy.server.close()
+  })
+
+  const response = await send(proxy.port, { body: JSON.stringify({ model: 'gpt-6.1-sol', stream: true }), headers: { 'content-type': 'application/json' } })
+
+  assert.equal(response.status, 502)
+  assert.equal(JSON.parse(response.text).error.message, 'dsh-tokenhub-gptfast upstream error')
+})
+
+test('completes normally when the upstream stream ends cleanly', { timeout: 5000 }, async (t) => {
+  const stub = await startStub((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: {"type":"response.created"}\n\n')
+    res.end('data: {"type":"response.completed"}\n\n')
+  })
+  const proxy = await startProxy({ upstreamBaseURL: `http://127.0.0.1:${stub.port}/v1`, enabled: true })
+  t.after(() => {
+    stub.server.close()
+    proxy.server.close()
+  })
+
+  const outcome = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: proxy.port, path: '/v1/responses', method: 'POST' }, (res) => {
+      let text = ''
+      res.on('data', (chunk) => {
+        text += chunk.toString('utf8')
+      })
+      res.on('close', () => resolve({ complete: res.complete, text }))
+    })
+    req.on('error', reject)
+    req.end(JSON.stringify({ model: 'gpt-6.1-sol', stream: true }))
+  })
+
+  assert.equal(outcome.complete, true)
+  assert.match(outcome.text, /response\.completed/)
+})
